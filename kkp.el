@@ -904,6 +904,35 @@ no-op in terminals where KKP is not active."
   (kkp-with-legacy-keys (apply orig-fun args)))
 
 
+(defconst kkp--setup-defer-interval 0.02
+  "Seconds between retries while waiting for `CSI ?' to become free.")
+
+(defun kkp--csi-question-handler-busy-p (terminal)
+  "Return non-nil if TERMINAL's `input-decode-map' has a live `CSI ?' handler.
+This indicates another async query (typically `xterm.el' version detection)
+is still pending; we must wait for it to fire and self-remove before
+registering ours, otherwise its blind cleanup will null out our entry."
+  (when (terminal-live-p terminal)
+    (with-selected-frame (car (frames-on-display-list terminal))
+      (functionp (lookup-key input-decode-map "\e[?")))))
+
+(defun kkp--start-terminal-setup (terminal deadline)
+  "Send the KKP capability query to TERMINAL, deferring if `CSI ?' is busy.
+DEADLINE is a time value (as returned by `time-add') after which we stop
+waiting and proceed anyway, to prevent infinite deferral when the pending
+handler never fires (e.g. a non-replying terminal on a slow SSH link)."
+  (when (terminal-live-p terminal)
+    (if (and (kkp--csi-question-handler-busy-p terminal)
+             (time-less-p (current-time) deadline))
+        (progn
+          (kkp--verbose "CSI ? busy (another query pending); deferring KKP setup")
+          (run-with-timer kkp--setup-defer-interval nil
+                          #'kkp--start-terminal-setup terminal deadline))
+      ;; https://sw.kovidgoyal.net/kitty/keyboard-protocol/#detection-of-support-for-this-protocol
+      ;; query for the current progressive enhancements together with the primary device attributes
+      (kkp--query-terminal-async "?u\e[c"
+                                 '(("\e[?" . kkp--terminal-setup)) terminal))))
+
 (cl-defun kkp-enable-in-terminal (&optional (terminal (kkp--selected-terminal)))
   "Try to enable KKP support in Emacs running in the TERMINAL."
   (interactive)
@@ -920,13 +949,13 @@ no-op in terminals where KKP is not active."
         (kkp--verbose "skipping enable: KKP already active in this terminal"))
        (t
         (kkp--verbose "enabling KKP in terminal...")
-        ;; NOTE: to avoid race conditions, we set the setup-started flag
-        ;; here to not send the query multiple times to the terminal
+        ;; Mark setup as started up-front so re-entry (e.g. focus change) does
+        ;; not start a second defer loop; the deferred retries call
+        ;; `kkp--start-terminal-setup' directly, bypassing this guard.
         (setf (kkp--state-setup-started state) t)
-        ;; https://sw.kovidgoyal.net/kitty/keyboard-protocol/#detection-of-support-for-this-protocol
-        ;; query for the current progressive enhancements together with the primary device attributes
-        (kkp--query-terminal-async "?u\e[c"
-                                   '(("\e[?" . kkp--terminal-setup)) terminal))))))
+        (let ((deadline (time-add (current-time)
+                                  (or kkp-terminal-query-timeout 2))))
+          (kkp--start-terminal-setup terminal deadline)))))))
 
 ;;;###autoload
 (defun kkp-disable-in-terminal ()
