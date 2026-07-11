@@ -383,5 +383,51 @@ enabled (1), not what was requested."
     (should hook-ran)
     (should (equal (kkp--state-enhancements state) 1))))
 
+;; ---------------------------------------------------------------------------
+;; evil-esc interplay: setup must survive a `:filter'-wrapped ESC in
+;; `input-decode-map' (evil-mode wraps it that way in ttys)
+;; ---------------------------------------------------------------------------
+
+(ert-deftest kkp-test/evil-esc-filter--setup-installs-decode-entries ()
+  "Setup installs its decode entries although ESC is wrapped by an evil filter.
+evil-mode rebinds ESC in `input-decode-map' to a `menu-item' whose :filter
+returns `[escape]' (a non-keymap) when it believes ESC was just typed.
+`kkp--terminal-setup' runs mid-decode of the query reply, where that
+heuristic misfires; without binding `evil-inhibit-esc' every
+`define-key' of our \"\\e[...\" prefixes then fails with \"starts with
+non-prefix key ESC\".  The filter below models the worst case: it yields
+the prefix keymap only under `evil-inhibit-esc'."
+  (let* ((reply (kkp-test--events "1u\e[?62c\e[?5u"))  ; setup reply + DA, then ?u readback
+         (i 0)
+         (state (kkp--make-state))
+         (inner (make-sparse-keymap))
+         (saved-esc (lookup-key input-decode-map [?\e])))
+    (unwind-protect
+        (progn
+          (define-key input-decode-map [?\e]
+                      `(menu-item "" ,inner :filter
+                                  ,(lambda (map)
+                                     (if (bound-and-true-p evil-inhibit-esc)
+                                         map
+                                       [escape]))))
+          (cl-letf (((symbol-function 'read-event)
+                     (lambda (&rest _) (prog1 (nth i reply) (setq i (1+ i)))))
+                    ((symbol-function 'kkp--selected-terminal) (lambda () 'fake-term))
+                    ((symbol-function 'kkp--terminal-state) (lambda (_) state))
+                    ((symbol-function 'kkp--ensure-state) (lambda (_) state))
+                    ((symbol-function 'send-string-to-terminal) (lambda (&rest _) nil))
+                    ((symbol-function 'kkp-setup-function-keys) (lambda (_) nil))
+                    ((symbol-function 'frames-on-display-list)
+                     (lambda (_) (list (selected-frame))))
+                    ((symbol-function 'normal-erase-is-backspace-mode) (lambda (&rest _) nil))
+                    ((symbol-function 'terminal-parameter) (lambda (&rest _) nil)))
+            (kkp--terminal-setup))
+          (should (equal (kkp--state-enhancements state) 5))
+          ;; every "\e[<prefix>" handler must have landed inside the wrapped map
+          (should (cl-every (lambda (prefix)
+                              (functionp (lookup-key inner (concat "[" (string prefix)))))
+                            kkp--key-prefixes)))
+      (define-key input-decode-map [?\e] saved-esc))))
+
 (provide 'kkp-tests)
 ;;; kkp-tests.el ends here
