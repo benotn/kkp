@@ -726,8 +726,23 @@ setup can be applied again later if needed."
 ;; the terminal is left in KKP encoding with no decode entries installed and
 ;; every KKP-encoded key arrives as garbage.  Binding `evil-inhibit-esc'
 ;; (evil's documented escape hatch) makes the filter deterministically return
-;; the prefix keymap.  The binding is inert when evil is not loaded.
+;; the prefix keymap.  The binding is inert when evil is not loaded.  Before
+;; the reply reaches that handler, the handshake advice below also preserves
+;; the prefix map while KKP setup is in progress.
 (defvar evil-inhibit-esc)
+
+(defun kkp--evil-esc-during-setup-a (orig-fun map)
+  "Preserve MAP while the selected terminal awaits KKP's handshake reply."
+  (let ((state (kkp--terminal-state (kkp--selected-terminal))))
+    (if (and state (kkp--state-setup-started state))
+        map
+      (funcall orig-fun map))))
+
+(defun kkp--maybe-enable-evil-esc-setup-advice ()
+  "Install KKP's optional Evil handshake compatibility advice."
+  (when (and (fboundp 'evil-esc)
+             (not (advice-member-p #'kkp--evil-esc-during-setup-a 'evil-esc)))
+    (advice-add 'evil-esc :around #'kkp--evil-esc-during-setup-a)))
 
 (defun kkp--terminal-teardown (terminal)
   "Run procedures to disable KKP in TERMINAL.
@@ -988,6 +1003,11 @@ This ensures display-symbols-key-p returns non nil in a terminal with KKP enable
    (global-kkp-mode
     ;; if terminal has KKP enabled, it supports symbol names as keys
     (advice-add 'display-symbol-keys-p :around #'kkp--display-symbol-keys-p)
+    (kkp--maybe-enable-evil-esc-setup-advice)
+    ;; KKP does not require Evil, so also cover Evil being loaded afterwards.
+    (with-eval-after-load 'evil
+      (when global-kkp-mode
+        (kkp--maybe-enable-evil-esc-setup-advice)))
     ;; call setup for future terminals to be opened
     (add-hook 'tty-setup-hook #'kkp-enable-in-terminal)
     ;; call teardown for terminals to be closed
@@ -1021,6 +1041,8 @@ This ensures display-symbols-key-p returns non nil in a terminal with KKP enable
       (kkp-enable-in-terminal)))
    (t
     (advice-remove 'display-symbol-keys-p #'kkp--display-symbol-keys-p)
+    (when (fboundp 'evil-esc)
+      (advice-remove 'evil-esc #'kkp--evil-esc-during-setup-a))
     (kkp--disable-in-active-terminals)
     (remove-hook 'tty-setup-hook #'kkp-enable-in-terminal)
     (remove-hook 'kill-emacs-hook #'kkp--disable-in-active-terminals)
