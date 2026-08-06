@@ -714,6 +714,36 @@ setup can be applied again later if needed."
       (setf (kkp--state-function-keys-set state) nil))))
 
 
+;; evil-mode in a tty replaces the ESC entry of `input-decode-map' with a
+;; `menu-item' whose :filter (`evil-esc') returns either the ESC prefix keymap
+;; or `[escape]'.  `kkp--terminal-setup' and `kkp--terminal-teardown' run from
+;; an `input-decode-map' handler, i.e. in the middle of decoding the reply to
+;; our terminal query: in that context the filter's heuristic ("the last event
+;; read was ESC and no further input is pending") misfires and returns
+;; `[escape]'.  `define-key' walking our "\e[..." sequences then finds ESC
+;; bound to a non-keymap and fails with "Key sequence M-[ ... starts with
+;; non-prefix key ESC" -- after the enhancement flags were already pushed, so
+;; the terminal is left in KKP encoding with no decode entries installed and
+;; every KKP-encoded key arrives as garbage.  Binding `evil-inhibit-esc'
+;; (evil's documented escape hatch) makes the filter deterministically return
+;; the prefix keymap.  The binding is inert when evil is not loaded.  Before
+;; the reply reaches that handler, the handshake advice below also preserves
+;; the prefix map while KKP setup is in progress.
+(defvar evil-inhibit-esc)
+
+(defun kkp--evil-esc-during-setup-a (orig-fun map)
+  "Preserve MAP while the selected terminal awaits KKP's handshake reply."
+  (let ((state (kkp--terminal-state (kkp--selected-terminal))))
+    (if (and state (kkp--state-setup-started state))
+        map
+      (funcall orig-fun map))))
+
+(defun kkp--maybe-enable-evil-esc-setup-advice ()
+  "Install KKP's optional Evil handshake compatibility advice."
+  (when (and (fboundp 'evil-esc)
+             (not (advice-member-p #'kkp--evil-esc-during-setup-a 'evil-esc)))
+    (advice-add 'evil-esc :around #'kkp--evil-esc-during-setup-a)))
+
 (defun kkp--terminal-teardown (terminal)
   "Run procedures to disable KKP in TERMINAL.
 A dead TERMINAL can be neither queried nor written to: reading its
@@ -735,12 +765,15 @@ ignored, since a dead terminal needs no teardown."
           (kkp-teardown-function-keys terminal)
           (send-string-to-terminal (kkp--csi-escape "<u") terminal)
 
-          (dolist (frame (frames-on-display-list terminal))
-            (with-selected-frame frame
-              (normal-erase-is-backspace-mode (kkp--state-previous-normal-erase (kkp--terminal-state terminal)))
-              (dolist (prefix kkp--key-prefixes)
-                (compat-call define-key input-decode-map (kkp--csi-escape (string prefix)) nil t))
-              (run-hooks 'kkp-terminal-teardown-complete-hook))))
+          ;; Bind `evil-inhibit-esc' so evil's ESC filter in `input-decode-map'
+          ;; stays a prefix while we modify "\e[..." entries (see its defvar).
+          (let ((evil-inhibit-esc t))
+            (dolist (frame (frames-on-display-list terminal))
+              (with-selected-frame frame
+                (normal-erase-is-backspace-mode (kkp--state-previous-normal-erase (kkp--terminal-state terminal)))
+                (dolist (prefix kkp--key-prefixes)
+                  (compat-call define-key input-decode-map (kkp--csi-escape (string prefix)) nil t))
+                (run-hooks 'kkp-terminal-teardown-complete-hook)))))
         ;; Mark the terminal inactive.  Either we just tore it down, or it is not
         ;; live anyway and should not be considered active.
         (let ((state (kkp--terminal-state terminal)))
@@ -789,14 +822,19 @@ does not have focus, as input from this terminal cannot be reliably read."
                       (kkp--reply-flags (kkp--query-terminal-sync "?u" ?u)))
                 (kkp-setup-function-keys terminal)
                 (setf (kkp--state-previous-normal-erase (kkp--ensure-state terminal)) (terminal-parameter terminal 'normal-erase-is-backspace))
-                (dolist (frame (frames-on-display-list terminal))
-                  (with-selected-frame frame
-                    (normal-erase-is-backspace-mode 1)
-                    ;; we register functions for each prefix to not interfere with e.g., M-[ I
-                    (dolist (prefix kkp--key-prefixes)
-                      (define-key input-decode-map (kkp--csi-escape (string prefix))
-                                  (lambda (_prompt) (kkp--process-keys prefix))))
-                    (run-hooks 'kkp-terminal-setup-complete-hook)))
+                ;; Bind `evil-inhibit-esc' so evil's ESC filter in
+                ;; `input-decode-map' stays a prefix while we install our
+                ;; "\e[..." entries (see its defvar above); we run mid-decode
+                ;; here, where the filter would otherwise return `[escape]'.
+                (let ((evil-inhibit-esc t))
+                  (dolist (frame (frames-on-display-list terminal))
+                    (with-selected-frame frame
+                      (normal-erase-is-backspace-mode 1)
+                      ;; we register functions for each prefix to not interfere with e.g., M-[ I
+                      (dolist (prefix kkp--key-prefixes)
+                        (define-key input-decode-map (kkp--csi-escape (string prefix))
+                                    (lambda (_prompt) (kkp--process-keys prefix))))
+                      (run-hooks 'kkp-terminal-setup-complete-hook))))
                 (kkp--verbose "setup complete; enhancements active")))))
       (kkp--verbose "setup response did not match (slow SSH? non-Kitty?); %s"
                     (kkp--format-bytes-and-readable terminal-input)))))
@@ -965,6 +1003,11 @@ This ensures display-symbols-key-p returns non nil in a terminal with KKP enable
    (global-kkp-mode
     ;; if terminal has KKP enabled, it supports symbol names as keys
     (advice-add 'display-symbol-keys-p :around #'kkp--display-symbol-keys-p)
+    (kkp--maybe-enable-evil-esc-setup-advice)
+    ;; KKP does not require Evil, so also cover Evil being loaded afterwards.
+    (with-eval-after-load 'evil
+      (when global-kkp-mode
+        (kkp--maybe-enable-evil-esc-setup-advice)))
     ;; call setup for future terminals to be opened
     (add-hook 'tty-setup-hook #'kkp-enable-in-terminal)
     ;; call teardown for terminals to be closed
@@ -998,6 +1041,8 @@ This ensures display-symbols-key-p returns non nil in a terminal with KKP enable
       (kkp-enable-in-terminal)))
    (t
     (advice-remove 'display-symbol-keys-p #'kkp--display-symbol-keys-p)
+    (when (fboundp 'evil-esc)
+      (advice-remove 'evil-esc #'kkp--evil-esc-during-setup-a))
     (kkp--disable-in-active-terminals)
     (remove-hook 'tty-setup-hook #'kkp-enable-in-terminal)
     (remove-hook 'kill-emacs-hook #'kkp--disable-in-active-terminals)

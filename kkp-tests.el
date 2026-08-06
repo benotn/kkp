@@ -383,5 +383,94 @@ enabled (1), not what was requested."
     (should hook-ran)
     (should (equal (kkp--state-enhancements state) 1))))
 
+;; ---------------------------------------------------------------------------
+;; evil-esc interplay: setup must survive a `:filter'-wrapped ESC in
+;; `input-decode-map' (evil-mode wraps it that way in ttys)
+;; ---------------------------------------------------------------------------
+
+(ert-deftest kkp-test/evil-esc-filter--setup-installs-decode-entries ()
+  "Setup installs its decode entries although ESC is wrapped by an evil filter.
+evil-mode rebinds ESC in `input-decode-map' to a `menu-item' whose :filter
+returns `[escape]' (a non-keymap) when it believes ESC was just typed.
+`kkp--terminal-setup' runs mid-decode of the query reply, where that
+heuristic misfires; without binding `evil-inhibit-esc' every
+`define-key' of our \"\\e[...\" prefixes then fails with \"starts with
+non-prefix key ESC\".  The filter below models the worst case: it yields
+the prefix keymap only under `evil-inhibit-esc'."
+  (let* ((reply (kkp-test--events "1u\e[?62c\e[?5u"))  ; setup reply + DA, then ?u readback
+         (i 0)
+         (state (kkp--make-state))
+         (inner (make-sparse-keymap))
+         (saved-esc (lookup-key input-decode-map [?\e])))
+    (unwind-protect
+        (progn
+          (define-key input-decode-map [?\e]
+                      `(menu-item "" ,inner :filter
+                                  ,(lambda (map)
+                                     (if (bound-and-true-p evil-inhibit-esc)
+                                         map
+                                       [escape]))))
+          (cl-letf (((symbol-function 'read-event)
+                     (lambda (&rest _) (prog1 (nth i reply) (setq i (1+ i)))))
+                    ((symbol-function 'kkp--selected-terminal) (lambda () 'fake-term))
+                    ((symbol-function 'kkp--terminal-state) (lambda (_) state))
+                    ((symbol-function 'kkp--ensure-state) (lambda (_) state))
+                    ((symbol-function 'send-string-to-terminal) (lambda (&rest _) nil))
+                    ((symbol-function 'kkp-setup-function-keys) (lambda (_) nil))
+                    ((symbol-function 'frames-on-display-list)
+                     (lambda (_) (list (selected-frame))))
+                    ((symbol-function 'normal-erase-is-backspace-mode) (lambda (&rest _) nil))
+                    ((symbol-function 'terminal-parameter) (lambda (&rest _) nil)))
+            (kkp--terminal-setup))
+          (should (equal (kkp--state-enhancements state) 5))
+          ;; every "\e[<prefix>" handler must have landed inside the wrapped map
+          (should (cl-every (lambda (prefix)
+                              (functionp (lookup-key inner (concat "[" (string prefix)))))
+                            kkp--key-prefixes)))
+      (define-key input-decode-map [?\e] saved-esc))))
+
+(ert-deftest kkp-test/evil-esc-filter--handshake-reaches-async-handler ()
+  "An in-flight KKP handshake keeps Evil's ESC filter on the prefix map."
+  (let* ((state (kkp--make-state :setup-started t))
+         (inner (make-sparse-keymap))
+         (saved-esc (lookup-key input-decode-map [?\e]))
+         (saved-unread unread-command-events)
+         (evil-esc-was-bound (fboundp 'evil-esc))
+         (saved-evil-esc (and (fboundp 'evil-esc) (symbol-function 'evil-esc)))
+         (handler-ran nil))
+    (unwind-protect
+        (progn
+          ;; Model Evil's worst case: it always turns ESC into `[escape]'.
+          (fset 'evil-esc (lambda (_map) [escape]))
+          (kkp--maybe-enable-evil-esc-setup-advice)
+          (define-key input-decode-map [?\e]
+                      `(menu-item "" ,inner :filter ,#'evil-esc))
+          (cl-letf (((symbol-function 'kkp--selected-terminal) (lambda () 'fake-term))
+                    ((symbol-function 'kkp--terminal-state) (lambda (_) state))
+                    ((symbol-function 'frames-on-display-list)
+                     (lambda (_) (list (selected-frame))))
+                    ((symbol-function 'send-string-to-terminal) (lambda (&rest _) nil)))
+            (kkp--query-terminal-async
+             "?u"
+             `(("\e[?" . ,(lambda () (setq handler-ran t))))
+             'fake-term)
+            ;; The handler was registered below Evil's ESC menu-item rather
+            ;; than discarded as a plain `escape' event.
+            (let ((handler (lookup-key inner "[?")))
+              (should (functionp handler))
+              (should (eq (evil-esc inner) inner))
+              (funcall handler))
+            (should handler-ran)
+            ;; The compatibility is limited to the brief setup window.
+            (setf (kkp--state-setup-started state) nil)
+            (should (equal (evil-esc inner) [escape]))))
+      (when (fboundp 'evil-esc)
+        (advice-remove 'evil-esc #'kkp--evil-esc-during-setup-a))
+      (if evil-esc-was-bound
+          (fset 'evil-esc saved-evil-esc)
+        (fmakunbound 'evil-esc))
+      (setq unread-command-events saved-unread)
+      (define-key input-decode-map [?\e] saved-esc))))
+
 (provide 'kkp-tests)
 ;;; kkp-tests.el ends here
